@@ -1,0 +1,80 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Moor - Winter Donation Coordination Platform (DynamoDB, Inventory Lambda, SNS)
+
+Parameters:
+  TableName:
+    Type: String
+    Default: moor_data
+  SweepSchedule:
+    Type: String
+    Default: rate(1 minute)
+
+Resources:
+  MoorTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref TableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  MoorVolunteerAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: moor-volunteer-alerts
+
+  MoorInventoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: moor-inventory-lambda
+      CodeUri: backend/lambdas/
+      Handler: inventory.handler
+      Runtime: python3.10
+      Timeout: 15
+      MemorySize: 256
+      Environment:
+        Variables:
+          DYNAMODB_TABLE_NAME: !Ref MoorTable
+          SNS_TOPIC_ARN: !Ref MoorVolunteerAlertsTopic
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MoorTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt MoorVolunteerAlertsTopic.TopicName
+      Events:
+        ScheduledExpirySweep:
+          Type: Schedule
+          Properties:
+            Schedule: !Ref SweepSchedule
+            Name: moor-expiry-sweep
+            Description: Reclaim expired reservation stock back to donation centre docks
+
+Outputs:
+  DynamoDBTableName:
+    Value: !Ref MoorTable
+  InventoryLambdaArn:
+    Value: !GetAtt MoorInventoryFunction.Arn
+  VolunteerAlertsTopicArn:
+    Value: !Ref MoorVolunteerAlertsTopic
