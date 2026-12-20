@@ -227,6 +227,10 @@ def _expire_claim_tx(ddb_client, table_name: str, claim: dict[str, Any], now_ms:
     claim_id = claim["id"]
     batch_id = claim["batch_id"]
     qty = int(claim["quantity"])
+    current_status = claim.get("status", "pending")
+    if current_status not in ("pending", "reserved"):
+        return False
+    history_entry = {"M": {"stage": {"S": "cancelled"}, "timestamp_ms": {"N": str(now_ms)}, "reason": {"S": "expired"}}}
 
     try:
         ddb_client.transact_write_items(
@@ -235,20 +239,23 @@ def _expire_claim_tx(ddb_client, table_name: str, claim: dict[str, Any], now_ms:
                     "Update": {
                         "TableName": table_name,
                         "Key": {"PK": {"S": "CLAIM"}, "SK": {"S": claim_id}},
-                        "ConditionExpression": "attribute_exists(PK) AND #st = :reserved AND expires_at_ms <= :now",
+                        "ConditionExpression": "attribute_exists(PK) AND #st = :expected_st AND expires_at_ms <= :now",
                         "UpdateExpression": (
                             "SET #st = :cancelled, GSI1PK = :gsi_cancelled, "
                             "cancel_reason = :expired, is_expired = :true, "
-                            "cancelled_at_ms = :now, updated_at_ms = :now"
+                            "cancelled_at_ms = :now, updated_at_ms = :now, "
+                            "stage_history = list_append(if_not_exists(stage_history, :empty_list), :entry)"
                         ),
                         "ExpressionAttributeNames": {"#st": "status"},
                         "ExpressionAttributeValues": {
-                            ":reserved": {"S": "reserved"},
+                            ":expected_st": {"S": current_status},
                             ":cancelled": {"S": "cancelled"},
                             ":gsi_cancelled": {"S": "CLAIM_STATUS#cancelled"},
                             ":expired": {"S": "expired"},
                             ":true": {"BOOL": True},
                             ":now": {"N": str(now_ms)},
+                            ":empty_list": {"L": []},
+                            ":entry": {"L": [history_entry]},
                         },
                     }
                 },
@@ -285,26 +292,27 @@ def sweep_expired_claims(payload: dict[str, Any]) -> dict[str, Any]:
     filter_batch_id = payload.get("batch_id")
 
     expired_ids: list[str] = []
-    # Query GSI1 for reserved claims whose expires_at_ms <= now_ms
+    # Query GSI1 for pending and legacy reserved claims whose expires_at_ms <= now_ms
     upper_sk = f"{now_ms:015d}~"
-    kwargs: dict[str, Any] = {
-        "IndexName": "GSI1",
-        "KeyConditionExpression": Key("GSI1PK").eq("CLAIM_STATUS#reserved") & Key("GSI1SK").lte(upper_sk),
-    }
+    for gsi_pk in ("CLAIM_STATUS#pending", "CLAIM_STATUS#reserved"):
+        kwargs: dict[str, Any] = {
+            "IndexName": "GSI1",
+            "KeyConditionExpression": Key("GSI1PK").eq(gsi_pk) & Key("GSI1SK").lte(upper_sk),
+        }
 
-    while True:
-        resp = table.query(**kwargs)
-        for raw_claim in resp.get("Items", []):
-            claim = _to_python(raw_claim)
-            if filter_batch_id and claim.get("batch_id") != filter_batch_id:
-                continue
-            if int(claim.get("expires_at_ms", 0)) <= now_ms:
-                if _expire_claim_tx(ddb_client, table_name, claim, now_ms):
-                    expired_ids.append(claim["id"])
-        last_key = resp.get("LastEvaluatedKey")
-        if not last_key:
-            break
-        kwargs["ExclusiveStartKey"] = last_key
+        while True:
+            resp = table.query(**kwargs)
+            for raw_claim in resp.get("Items", []):
+                claim = _to_python(raw_claim)
+                if filter_batch_id and claim.get("batch_id") != filter_batch_id:
+                    continue
+                if int(claim.get("expires_at_ms", 0)) <= now_ms:
+                    if _expire_claim_tx(ddb_client, table_name, claim, now_ms):
+                        expired_ids.append(claim["id"])
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            kwargs["ExclusiveStartKey"] = last_key
 
     return _response(200, {"expired_count": len(expired_ids), "expired_claim_ids": expired_ids})
 
@@ -521,7 +529,7 @@ def create_claim(payload: dict[str, Any]) -> dict[str, Any]:
     claim_item = {
         "PK": "CLAIM",
         "SK": claim_id,
-        "GSI1PK": "CLAIM_STATUS#reserved",
+        "GSI1PK": "CLAIM_STATUS#pending",
         "GSI1SK": f"{expires_at_ms:015d}#{claim_id}",
         "id": claim_id,
         "batch_id": batch["id"],
@@ -531,9 +539,10 @@ def create_claim(payload: dict[str, Any]) -> dict[str, Any]:
         "category_id": batch["category_id"],
         "size_id": batch["size_id"],
         "quantity": qty,
-        "status": "reserved",
+        "status": "pending",
         "idempotency_key": idempotency_key,
         "is_expired": False,
+        "stage_history": [{"stage": "pending", "timestamp_ms": now_ms}],
         "created_at_ms": now_ms,
         "expires_at_ms": expires_at_ms,
         "updated_at_ms": now_ms,
@@ -600,11 +609,14 @@ def create_claim(payload: dict[str, Any]) -> dict[str, Any]:
                 if existing_claim:
                     return _response(200, {"claim": existing_claim, "idempotent_replay": True})
         # Reason 1 = BATCH available_qty insufficient
+        fresh_batch = _get_item(table, "BATCH", batch["id"])
+        remaining_qty = int(fresh_batch.get("available_qty", 0)) if fresh_batch else 0
         return _response(
             409,
             {
-                "error": "Already moored",
-                "detail": "Already moored — stock on this boat has already been claimed",
+                "error": "Already held",
+                "detail": f"Already held — already moored; {remaining_qty} remaining on this crate",
+                "remaining_qty": remaining_qty,
             },
         )
 
@@ -617,8 +629,12 @@ def transition_claim(payload: dict[str, Any]) -> dict[str, Any]:
     ddb_client = _ddb_client()
 
     claim_id = payload["claim_id"]
-    action = payload["action"]
+    action = payload.get("action")
+    target_status = payload.get("status")
     now_ms = _now_ms()
+
+    if not action and not target_status:
+        return _response(422, {"detail": "Either 'action' or 'status' is required"})
 
     claim = _get_item(table, "CLAIM", claim_id)
     if not claim:
@@ -629,23 +645,58 @@ def transition_claim(payload: dict[str, Any]) -> dict[str, Any]:
     batch_id = claim["batch_id"]
     shelter_id = claim["shelter_id"]
 
-    # If claim is reserved and already past expiry, auto-expire it immediately
-    if current_status == "reserved" and now_ms > int(claim["expires_at_ms"]):
+    # Map action <-> target status
+    action_to_status = {
+        "assign": "assigned",
+        "pick_up": "picked_up",
+        "in_transit": "in_transit",
+        "depart": "in_transit",
+        "deliver": "delivered",
+        "cancel": "cancelled",
+    }
+    if target_status is None:
+        if action not in action_to_status:
+            return _response(400, {"detail": f"Unknown transition action: {action}"})
+        target_status = action_to_status[action]
+
+    # If claim is pending/reserved and already past expiry, auto-expire it immediately
+    if current_status in ("pending", "reserved") and now_ms > int(claim["expires_at_ms"]):
         _expire_claim_tx(ddb_client, table_name, claim, now_ms)
-        if action in ("depart", "deliver"):
+        if target_status != "cancelled":
             return _response(
                 409,
-                {"detail": "Reservation expired — rope slackened and stock returned to dock"},
+                {"detail": "Reservation expired — claim released and stock returned to crate"},
             )
         updated_claim = _get_item(table, "CLAIM", claim_id)
         return _response(200, {"claim": updated_claim})
 
-    if action == "depart":
-        if current_status != "reserved":
+    def _history_entry(stage: str, reason: Optional[str] = None) -> dict[str, Any]:
+        m: dict[str, Any] = {
+            "stage": {"S": stage},
+            "timestamp_ms": {"N": str(now_ms)},
+        }
+        if reason:
+            m["reason"] = {"S": reason}
+        return {"M": m}
+
+    # Strict stage progression: pending -> assigned -> picked_up -> in_transit -> delivered
+    # (plus legacy `action == "depart"` shortcut for backward compatibility with existing tests)
+    strict_next = {
+        "pending": "assigned",
+        "reserved": "assigned",
+        "assigned": "picked_up",
+        "picked_up": "in_transit",
+        "in_transit": "delivered",
+    }
+    active_cancellable = ("pending", "reserved", "assigned", "picked_up", "in_transit")
+
+    if target_status == "cancelled":
+        if current_status not in active_cancellable:
             return _response(
                 409,
-                {"detail": f"Cannot depart from status '{current_status}'; must be 'reserved'"},
+                {"detail": f"Cannot cancel claim in status '{current_status}'"},
             )
+        batch_source_field = "in_transit_qty" if current_status == "in_transit" else "reserved_qty"
         try:
             ddb_client.transact_write_items(
                 TransactItems=[
@@ -653,19 +704,131 @@ def transition_claim(payload: dict[str, Any]) -> dict[str, Any]:
                         "Update": {
                             "TableName": table_name,
                             "Key": {"PK": {"S": "CLAIM"}, "SK": {"S": claim_id}},
-                            "ConditionExpression": (
-                                "attribute_exists(PK) AND #st = :reserved AND expires_at_ms >= :now"
-                            ),
+                            "ConditionExpression": "attribute_exists(PK) AND #st = :expected_st",
                             "UpdateExpression": (
-                                "SET #st = :in_transit, GSI1PK = :gsi, "
-                                "departed_at_ms = :now, updated_at_ms = :now"
+                                "SET #st = :cancelled, GSI1PK = :gsi, "
+                                "cancel_reason = :reason, cancelled_at_ms = :now, updated_at_ms = :now, "
+                                "stage_history = list_append(if_not_exists(stage_history, :empty_list), :entry)"
                             ),
                             "ExpressionAttributeNames": {"#st": "status"},
                             "ExpressionAttributeValues": {
-                                ":reserved": {"S": "reserved"},
+                                ":expected_st": {"S": current_status},
+                                ":cancelled": {"S": "cancelled"},
+                                ":gsi": {"S": "CLAIM_STATUS#cancelled"},
+                                ":reason": {"S": "volunteer_cancelled"},
+                                ":now": {"N": str(now_ms)},
+                                ":empty_list": {"L": []},
+                                ":entry": {"L": [_history_entry("cancelled", "volunteer_cancelled")]},
+                            },
+                        }
+                    },
+                    {
+                        "Update": {
+                            "TableName": table_name,
+                            "Key": {"PK": {"S": "BATCH"}, "SK": {"S": batch_id}},
+                            "ConditionExpression": f"attribute_exists(PK) AND {batch_source_field} >= :qty",
+                            "UpdateExpression": (
+                                f"SET {batch_source_field} = {batch_source_field} - :qty, "
+                                "available_qty = available_qty + :qty, "
+                                "updated_at_ms = :now"
+                            ),
+                            "ExpressionAttributeValues": {
+                                ":qty": {"N": str(qty)},
+                                ":now": {"N": str(now_ms)},
+                            },
+                        }
+                    },
+                ]
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "TransactionCanceledException":
+                return _response(409, {"detail": "Could not cancel claim; status changed concurrently"})
+            raise
+
+    elif target_status in ("assigned", "picked_up"):
+        expected_next = strict_next.get(current_status)
+        if expected_next != target_status:
+            return _response(
+                409,
+                {
+                    "detail": (
+                        f"Invalid stage transition from '{current_status}' to '{target_status}'; "
+                        f"next valid stage is '{expected_next or 'none'}'"
+                    )
+                },
+            )
+        ts_field = "assigned_at_ms" if target_status == "assigned" else "picked_up_at_ms"
+        try:
+            ddb_client.transact_write_items(
+                TransactItems=[
+                    {
+                        "Update": {
+                            "TableName": table_name,
+                            "Key": {"PK": {"S": "CLAIM"}, "SK": {"S": claim_id}},
+                            "ConditionExpression": "attribute_exists(PK) AND #st = :expected_st",
+                            "UpdateExpression": (
+                                f"SET #st = :target_st, GSI1PK = :gsi, "
+                                f"{ts_field} = :now, updated_at_ms = :now, "
+                                "stage_history = list_append(if_not_exists(stage_history, :empty_list), :entry)"
+                            ),
+                            "ExpressionAttributeNames": {"#st": "status"},
+                            "ExpressionAttributeValues": {
+                                ":expected_st": {"S": current_status},
+                                ":target_st": {"S": target_status},
+                                ":gsi": {"S": f"CLAIM_STATUS#{target_status}"},
+                                ":now": {"N": str(now_ms)},
+                                ":empty_list": {"L": []},
+                                ":entry": {"L": [_history_entry(target_status)]},
+                            },
+                        }
+                    }
+                ]
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "TransactionCanceledException":
+                return _response(409, {"detail": "Claim status changed concurrently; retry"})
+            raise
+
+    elif target_status == "in_transit":
+        is_legacy_depart = action == "depart"
+        allowed_sources = ("pending", "reserved", "picked_up") if is_legacy_depart else ("picked_up",)
+        if current_status not in allowed_sources:
+            expected_next = strict_next.get(current_status)
+            return _response(
+                409,
+                {
+                    "detail": (
+                        f"Invalid stage transition from '{current_status}' to 'in_transit'; "
+                        f"next valid stage is '{expected_next or 'none'}'"
+                    )
+                },
+            )
+        claim_cond = (
+            "attribute_exists(PK) AND #st = :expected_st AND expires_at_ms >= :now"
+            if current_status in ("pending", "reserved")
+            else "attribute_exists(PK) AND #st = :expected_st"
+        )
+        try:
+            ddb_client.transact_write_items(
+                TransactItems=[
+                    {
+                        "Update": {
+                            "TableName": table_name,
+                            "Key": {"PK": {"S": "CLAIM"}, "SK": {"S": claim_id}},
+                            "ConditionExpression": claim_cond,
+                            "UpdateExpression": (
+                                "SET #st = :in_transit, GSI1PK = :gsi, "
+                                "in_transit_at_ms = :now, departed_at_ms = :now, updated_at_ms = :now, "
+                                "stage_history = list_append(if_not_exists(stage_history, :empty_list), :entry)"
+                            ),
+                            "ExpressionAttributeNames": {"#st": "status"},
+                            "ExpressionAttributeValues": {
+                                ":expected_st": {"S": current_status},
                                 ":in_transit": {"S": "in_transit"},
                                 ":gsi": {"S": "CLAIM_STATUS#in_transit"},
                                 ":now": {"N": str(now_ms)},
+                                ":empty_list": {"L": []},
+                                ":entry": {"L": [_history_entry("in_transit")]},
                             },
                         }
                     },
@@ -692,20 +855,20 @@ def transition_claim(payload: dict[str, Any]) -> dict[str, Any]:
                 return _response(409, {"detail": "Reservation expired or status changed concurrently"})
             raise
 
-    elif action == "deliver":
-        if current_status not in ("reserved", "in_transit"):
+    elif target_status == "delivered":
+        if current_status != "in_transit":
+            expected_next = strict_next.get(current_status)
             return _response(
                 409,
-                {"detail": f"Cannot deliver from status '{current_status}'"},
+                {
+                    "detail": (
+                        f"Invalid stage transition from '{current_status}' to 'delivered'; "
+                        f"next valid stage is '{expected_next or 'none'}'"
+                    )
+                },
             )
 
         stock_key = f"{claim['category_id']}::{claim['size_id']}"
-        batch_source_field = "reserved_qty" if current_status == "reserved" else "in_transit_qty"
-        claim_cond = (
-            "attribute_exists(PK) AND #st = :expected_st AND expires_at_ms >= :now"
-            if current_status == "reserved"
-            else "attribute_exists(PK) AND #st = :expected_st"
-        )
 
         # Ensure shelter stock map exists before incrementing nested key
         shelter = _get_item(table, "SHELTER", shelter_id)
@@ -725,11 +888,11 @@ def transition_claim(payload: dict[str, Any]) -> dict[str, Any]:
                         "Update": {
                             "TableName": table_name,
                             "Key": {"PK": {"S": "CLAIM"}, "SK": {"S": claim_id}},
-                            "ConditionExpression": claim_cond,
+                            "ConditionExpression": "attribute_exists(PK) AND #st = :expected_st",
                             "UpdateExpression": (
                                 "SET #st = :delivered, GSI1PK = :gsi, "
-                                "departed_at_ms = if_not_exists(departed_at_ms, :now), "
-                                "delivered_at_ms = :now, updated_at_ms = :now"
+                                "delivered_at_ms = :now, updated_at_ms = :now, "
+                                "stage_history = list_append(if_not_exists(stage_history, :empty_list), :entry)"
                             ),
                             "ExpressionAttributeNames": {"#st": "status"},
                             "ExpressionAttributeValues": {
@@ -737,6 +900,8 @@ def transition_claim(payload: dict[str, Any]) -> dict[str, Any]:
                                 ":delivered": {"S": "delivered"},
                                 ":gsi": {"S": "CLAIM_STATUS#delivered"},
                                 ":now": {"N": str(now_ms)},
+                                ":empty_list": {"L": []},
+                                ":entry": {"L": [_history_entry("delivered")]},
                             },
                         }
                     },
@@ -744,9 +909,9 @@ def transition_claim(payload: dict[str, Any]) -> dict[str, Any]:
                         "Update": {
                             "TableName": table_name,
                             "Key": {"PK": {"S": "BATCH"}, "SK": {"S": batch_id}},
-                            "ConditionExpression": f"attribute_exists(PK) AND {batch_source_field} >= :qty",
+                            "ConditionExpression": "attribute_exists(PK) AND in_transit_qty >= :qty",
                             "UpdateExpression": (
-                                f"SET {batch_source_field} = {batch_source_field} - :qty, "
+                                "SET in_transit_qty = in_transit_qty - :qty, "
                                 "delivered_qty = delivered_qty + :qty, "
                                 "updated_at_ms = :now"
                             ),
@@ -779,60 +944,8 @@ def transition_claim(payload: dict[str, Any]) -> dict[str, Any]:
             if exc.response.get("Error", {}).get("Code") == "TransactionCanceledException":
                 return _response(409, {"detail": "Could not deliver claim; status changed or expired"})
             raise
-
-    elif action == "cancel":
-        if current_status not in ("reserved", "in_transit"):
-            return _response(
-                409,
-                {"detail": f"Cannot cancel claim in status '{current_status}'"},
-            )
-        batch_source_field = "reserved_qty" if current_status == "reserved" else "in_transit_qty"
-        try:
-            ddb_client.transact_write_items(
-                TransactItems=[
-                    {
-                        "Update": {
-                            "TableName": table_name,
-                            "Key": {"PK": {"S": "CLAIM"}, "SK": {"S": claim_id}},
-                            "ConditionExpression": "attribute_exists(PK) AND #st = :expected_st",
-                            "UpdateExpression": (
-                                "SET #st = :cancelled, GSI1PK = :gsi, "
-                                "cancel_reason = :reason, cancelled_at_ms = :now, updated_at_ms = :now"
-                            ),
-                            "ExpressionAttributeNames": {"#st": "status"},
-                            "ExpressionAttributeValues": {
-                                ":expected_st": {"S": current_status},
-                                ":cancelled": {"S": "cancelled"},
-                                ":gsi": {"S": "CLAIM_STATUS#cancelled"},
-                                ":reason": {"S": "volunteer_cancelled"},
-                                ":now": {"N": str(now_ms)},
-                            },
-                        }
-                    },
-                    {
-                        "Update": {
-                            "TableName": table_name,
-                            "Key": {"PK": {"S": "BATCH"}, "SK": {"S": batch_id}},
-                            "ConditionExpression": f"attribute_exists(PK) AND {batch_source_field} >= :qty",
-                            "UpdateExpression": (
-                                f"SET {batch_source_field} = {batch_source_field} - :qty, "
-                                "available_qty = available_qty + :qty, "
-                                "updated_at_ms = :now"
-                            ),
-                            "ExpressionAttributeValues": {
-                                ":qty": {"N": str(qty)},
-                                ":now": {"N": str(now_ms)},
-                            },
-                        }
-                    },
-                ]
-            )
-        except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") == "TransactionCanceledException":
-                return _response(409, {"detail": "Could not cancel claim; status changed concurrently"})
-            raise
     else:
-        return _response(400, {"detail": f"Unknown transition action: {action}"})
+        return _response(400, {"detail": f"Unknown transition target status: {target_status}"})
 
     updated_claim = _get_item(table, "CLAIM", claim_id)
     return _response(200, {"claim": updated_claim})

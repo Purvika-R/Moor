@@ -1,14 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, api, generateIdempotencyKey } from '../api';
 import type { Claim, HarbourSnapshot, Shelter, StockBatch } from '../types';
-import { Snowfall } from './Snowfall';
 
 interface ShelterFloorPlanProps {
   snapshot: HarbourSnapshot;
   nowMs: number;
   onRefresh: () => Promise<void>;
   onOpenLogbook: (section?: string) => void;
-  onTransitionClaim: (claimId: string, action: 'depart' | 'deliver' | 'cancel') => Promise<void>;
+  onTransitionClaim: (
+    claimId: string,
+    action: 'assign' | 'pick_up' | 'in_transit' | 'depart' | 'deliver' | 'cancel'
+  ) => Promise<void>;
   onAdjustShelterStock: (shelterId: string, categoryId: string, sizeId: string, delta: number) => Promise<void>;
   onWhisper: (msg: string) => void;
 }
@@ -99,6 +101,51 @@ function getShelterNeed(shelter: Shelter) {
   return { urgent, ratio, totalStock, totalThreshold, totalDeficit };
 }
 
+const ACTIVE_CLAIM_STATUSES = new Set(['pending', 'reserved', 'assigned', 'picked_up', 'in_transit']);
+
+function formatStageLabel(status: Claim['status'], isExpired?: boolean): string {
+  if (isExpired) return 'Expired';
+  switch (status) {
+    case 'pending':
+    case 'reserved':
+      return 'Pending';
+    case 'assigned':
+      return 'Assigned';
+    case 'picked_up':
+      return 'Picked Up';
+    case 'in_transit':
+      return 'In Transit';
+    case 'delivered':
+      return 'Delivered';
+    case 'cancelled':
+      return 'Cancelled';
+  }
+}
+
+function formatTimeShort(tsMs?: number): string {
+  if (!tsMs) return '';
+  const d = new Date(tsMs);
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function getNextStageAction(
+  status: Claim['status']
+): { action: 'assign' | 'pick_up' | 'in_transit' | 'deliver'; label: string } | null {
+  switch (status) {
+    case 'pending':
+    case 'reserved':
+      return { action: 'assign', label: 'Assign' };
+    case 'assigned':
+      return { action: 'pick_up', label: 'Mark Picked Up' };
+    case 'picked_up':
+      return { action: 'in_transit', label: 'Start Transit' };
+    case 'in_transit':
+      return { action: 'deliver', label: 'Mark Delivered' };
+    default:
+      return null;
+  }
+}
+
 function truncateText(text: string, maxLen: number): string {
   if (text.length <= maxLen) return text;
   return `${text.slice(0, maxLen - 1)}…`;
@@ -168,6 +215,46 @@ export function ShelterFloorPlan({
     }
   }, [volunteers, volA, volB]);
 
+  // Deterministic local snow flakes per shelter room (only rendered when urgent)
+  const roomSnowflakes = useMemo(() => {
+    return Array.from({ length: 18 }, (_, i) => {
+      const sA = ((i * 53 + 17) % 100) / 100;
+      const sB = ((i * 37 + 11) % 100) / 100;
+      return {
+        id: i,
+        xPct: 0.04 + sA * 0.92,
+        r: 1.4 + sB * 1.8,
+        dur: 6.5 + sA * 5.5,
+        delay: -(sB * 9),
+      };
+    });
+  }, []);
+
+  // Active claims indexed by batch_id so held crates turn pine green and show holder info
+  const activeClaimsByBatch = useMemo(() => {
+    const map = new Map<string, Claim[]>();
+    for (const c of snapshot.claims) {
+      if (ACTIVE_CLAIM_STATUSES.has(c.status)) {
+        const list = map.get(c.batch_id) || [];
+        list.push(c);
+        map.set(c.batch_id, list);
+      }
+    }
+    return map;
+  }, [snapshot.claims]);
+
+  // Recent claim log for visible timestamped feed
+  const recentClaims = useMemo(() => snapshot.claims.slice(0, 6), [snapshot.claims]);
+
+  const supplyUnitLabel = (categoryId: string, qty: number): string => {
+    const cat = catMap.get(categoryId);
+    if (!cat) return 'items';
+    if (cat.unit && cat.unit.trim()) return cat.unit.trim().toLowerCase();
+    const base = cat.name.trim().toLowerCase();
+    if (qty === 1 || base.endsWith('s')) return base;
+    return `${base}s`;
+  };
+
   // Track expired claims so they smoothly fade out and then get removed from the slot
   useEffect(() => {
     const now = Date.now();
@@ -175,7 +262,7 @@ export function ShelterFloorPlan({
     const currentReserved = new Map<string, Claim>();
 
     for (const c of snapshot.claims) {
-      if (c.status === 'reserved') {
+      if (c.status === 'pending' || c.status === 'reserved') {
         if (c.expires_at_ms <= now) {
           newlyExpired.push(c);
         } else {
@@ -239,8 +326,8 @@ export function ShelterFloorPlan({
   // Layout left storerooms (donation centres) & square slots on shelves
   const storerooms = useMemo<StoreroomLayout[]>(() => {
     if (centres.length === 0) return [];
-    const topY = 78;
-    const bottomY = 716;
+    const topY = 114;
+    const bottomY = 670;
     const gap = 16;
     const roomX = 48;
     const roomW = 452;
@@ -325,8 +412,8 @@ export function ShelterFloorPlan({
   // Layout right shelter rooms
   const shelterRooms = useMemo<ShelterRoomLayout[]>(() => {
     if (shelters.length === 0) return [];
-    const topY = 78;
-    const bottomY = 716;
+    const topY = 114;
+    const bottomY = 670;
     const gap = 16;
     const roomX = 936;
     const roomW = 456;
@@ -393,13 +480,20 @@ export function ShelterFloorPlan({
         const apiErr = err as ApiError;
         const msg = (apiErr.detail || '').toLowerCase();
         const alreadyHeld =
-          apiErr.status === 409 || msg.includes('already moored') || msg.includes('already held') || msg.includes('insufficient');
+          apiErr.status === 409 ||
+          msg.includes('already moored') ||
+          msg.includes('already held') ||
+          msg.includes('insufficient');
+        const rem =
+          apiErr.remaining_qty !== undefined
+            ? apiErr.remaining_qty
+            : batchMap.get(selectedBatchId)?.available_qty ?? 0;
         return {
           volunteerId,
           volunteerName,
           won: false,
           quantity: reqQty,
-          note: alreadyHeld ? 'Already held.' : apiErr.detail || 'Already held.',
+          note: alreadyHeld ? `Already held · ${rem} left` : apiErr.detail || `Already held · ${rem} left`,
         };
       }
     };
@@ -438,7 +532,15 @@ export function ShelterFloorPlan({
     } catch (err) {
       const apiErr = err as ApiError;
       const msg = (apiErr.detail || '').toLowerCase();
-      onWhisper(apiErr.status === 409 || msg.includes('already moored') ? 'Already held.' : apiErr.detail);
+      const rem =
+        apiErr.remaining_qty !== undefined
+          ? apiErr.remaining_qty
+          : batchMap.get(selectedBatchId)?.available_qty ?? 0;
+      onWhisper(
+        apiErr.status === 409 || msg.includes('already moored') || msg.includes('already held')
+          ? `Already held · ${rem} remaining`
+          : apiErr.detail
+      );
     } finally {
       setBusy(false);
     }
@@ -476,8 +578,10 @@ export function ShelterFloorPlan({
 
     for (const c of snapshot.claims) {
       if (suppressedRaceClaimIds.has(c.id)) continue;
-      if (c.status === 'reserved' || c.status === 'in_transit') {
-        const isFading = fadingClaims.has(c.id) || (c.status === 'reserved' && c.expires_at_ms <= nowMs);
+      if (ACTIVE_CLAIM_STATUSES.has(c.status)) {
+        const isFading =
+          fadingClaims.has(c.id) ||
+          ((c.status === 'pending' || c.status === 'reserved') && c.expires_at_ms <= nowMs);
         list.push({ claim: c, expiring: isFading });
         seen.add(c.id);
       }
@@ -540,13 +644,29 @@ export function ShelterFloorPlan({
         <rect width="100%" height="100%" filter="url(#linen-noise)" opacity="0.2" />
       </svg>
 
-      {/* Slow, low-opacity background snowfall */}
-      <Snowfall />
-
-      {/* Top corners: Plain title & Logbook drawer trigger */}
+      {/* Top corners: Header tagline, 3-step guide, legend & Logbook trigger */}
       <div className="plan-corner-tl">
-        <h1>Moor</h1>
-        <span>{snapshot.settings.harbour_name || 'Shelter Floor Plan'}</span>
+        <div style={{ display: 'flex', alignItems: 'baseline', gap: 12 }}>
+          <h1>Moor</h1>
+          <span className="plan-tagline">Blankets and jackets, claimed once. Never double-booked.</span>
+        </div>
+        <div className="plan-sub-strip">
+          <span className="plan-steps">
+            <strong>1.</strong> Crate offers stock &nbsp;→&nbsp; <strong>2.</strong> Volunteer claims it &nbsp;→&nbsp;{' '}
+            <strong>3.</strong> Delivery moves it to the shelter
+          </span>
+          <span className="plan-legend" aria-label="Color legend">
+            <span>
+              <i className="legend-dot legend-green" /> Held
+            </span>
+            <span>
+              <i className="legend-dot legend-amber" /> Needs stock
+            </span>
+            <span>
+              <i className="legend-dot legend-faded" /> Expired
+            </span>
+          </span>
+        </div>
       </div>
 
       <div className="plan-corner-tr" onClick={(e) => e.stopPropagation()}>
@@ -559,6 +679,9 @@ export function ShelterFloorPlan({
             Set hold window
           </button>
         )}
+        <button type="button" className="ink-btn ink-btn-quiet" onClick={() => onOpenLogbook('reports')}>
+          Reports
+        </button>
         <button type="button" className="ink-btn ink-btn-quiet" onClick={() => onRefresh()}>
           Refresh
         </button>
@@ -589,7 +712,7 @@ export function ShelterFloorPlan({
         {/* Quiet architectural zone labels */}
         <text
           x="52"
-          y="64"
+          y="102"
           className="sans"
           fontSize="10.5"
           fontWeight="600"
@@ -601,7 +724,7 @@ export function ShelterFloorPlan({
         </text>
         <text
           x="718"
-          y="64"
+          y="102"
           textAnchor="middle"
           className="sans"
           fontSize="10.5"
@@ -614,7 +737,7 @@ export function ShelterFloorPlan({
         </text>
         <text
           x="940"
-          y="64"
+          y="102"
           className="sans"
           fontSize="10.5"
           fontWeight="600"
@@ -626,8 +749,8 @@ export function ShelterFloorPlan({
         </text>
 
         {/* Subtle corridor boundary lines */}
-        <line x1="518" y1="78" x2="518" y2="716" stroke="#262420" strokeOpacity="0.09" strokeDasharray="4 6" />
-        <line x1="918" y1="78" x2="918" y2="716" stroke="#262420" strokeOpacity="0.09" strokeDasharray="4 6" />
+        <line x1="518" y1="114" x2="518" y2="670" stroke="#262420" strokeOpacity="0.09" strokeDasharray="4 6" />
+        <line x1="918" y1="114" x2="918" y2="670" stroke="#262420" strokeOpacity="0.09" strokeDasharray="4 6" />
 
         {/* Empty floor plan invitation */}
         {isEmpty && (
@@ -762,6 +885,13 @@ export function ShelterFloorPlan({
                 const { batch } = slot;
                 const isSelected = batch.id === selectedBatchId;
                 const isEmptySlot = batch.available_qty === 0;
+                const activeClaims = activeClaimsByBatch.get(batch.id) || [];
+                const isHeld = activeClaims.length > 0;
+                const primaryClaim = activeClaims[0];
+                const holderName = primaryClaim ? volMap.get(primaryClaim.volunteer_id)?.name || 'Volunteer' : '';
+                const heldLabel = primaryClaim
+                  ? `Held by ${truncateText(holderName, 10)} · ${primaryClaim.quantity} ${supplyUnitLabel(primaryClaim.category_id, primaryClaim.quantity)}`
+                  : '';
                 const catName = catMap.get(batch.category_id)?.name || 'Supplies';
                 const sizeName = sizeMap.get(batch.size_id)?.name || '';
                 const s = room.slotSize;
@@ -775,17 +905,17 @@ export function ShelterFloorPlan({
                       selectSlot(batch);
                     }}
                   >
-                    {/* Square slot box */}
+                    {/* Square crate box (turns pine green when held) */}
                     <rect
                       x={slot.x}
                       y={slot.y}
                       width={s}
                       height={s}
                       rx="2"
-                      fill={isSelected ? '#ebf3ee' : isEmptySlot ? '#ede5d4' : '#fbf8f1'}
-                      stroke={isSelected ? '#2a5c43' : '#262420'}
-                      strokeWidth={isSelected ? 2.4 : 1.5}
-                      strokeDasharray={isEmptySlot && !isSelected ? '3 3' : undefined}
+                      fill={isHeld ? '#dcebe2' : isSelected ? '#ebf3ee' : isEmptySlot ? '#ede5d4' : '#fbf8f1'}
+                      stroke={isHeld || isSelected ? '#2a5c43' : '#262420'}
+                      strokeWidth={isHeld || isSelected ? 2.4 : 1.5}
+                      strokeDasharray={isEmptySlot && !isSelected && !isHeld ? '3 3' : undefined}
                     />
 
                     {/* Slot tag peg on right edge */}
@@ -793,7 +923,7 @@ export function ShelterFloorPlan({
                       cx={slot.pegX}
                       cy={slot.pegY}
                       r="3"
-                      fill={isSelected ? '#2a5c43' : '#262420'}
+                      fill={isHeld || isSelected ? '#2a5c43' : '#262420'}
                     />
 
                     {/* Count inside square slot (tabular sans) */}
@@ -804,7 +934,7 @@ export function ShelterFloorPlan({
                       className="tabular"
                       fontSize={s >= 50 ? '19' : '16'}
                       fontWeight="600"
-                      fill={isEmptySlot ? '#8c857a' : isSelected ? '#2a5c43' : '#262420'}
+                      fill={isHeld ? '#2a5c43' : isEmptySlot ? '#8c857a' : isSelected ? '#2a5c43' : '#262420'}
                     >
                       {batch.available_qty}
                     </text>
@@ -816,7 +946,7 @@ export function ShelterFloorPlan({
                         textAnchor="middle"
                         className="tabular"
                         fontSize="10"
-                        fill="#57524a"
+                        fill={isHeld ? '#2a5c43' : '#57524a'}
                       >
                         of {batch.total_qty}
                       </text>
@@ -829,7 +959,7 @@ export function ShelterFloorPlan({
                       className="sans"
                       fontSize="11"
                       fontWeight="600"
-                      fill="#262420"
+                      fill={isHeld ? '#2a5c43' : '#262420'}
                     >
                       {truncateText(batch.boat_name, 16)}
                     </text>
@@ -837,10 +967,11 @@ export function ShelterFloorPlan({
                       x={slot.x}
                       y={slot.shelfY + 29}
                       className="sans"
-                      fontSize="10"
-                      fill="#57524a"
+                      fontSize="9.8"
+                      fontWeight={isHeld ? '600' : '400'}
+                      fill={isHeld ? '#2a5c43' : '#57524a'}
                     >
-                      {truncateText(`${catName}${sizeName ? ` · ${sizeName}` : ''}`, 19)}
+                      {isHeld ? truncateText(heldLabel, 26) : truncateText(`${catName}${sizeName ? ` · ${sizeName}` : ''}`, 20)}
                     </text>
                   </g>
                 );
@@ -889,6 +1020,38 @@ export function ShelterFloorPlan({
                 height={room.h}
                 fill={urgent ? `rgba(248, 232, 205, ${0.42 + ratio * 0.34})` : 'rgba(251, 248, 241, 0.8)'}
               />
+
+              {/* Local snowfall ONLY in shelter rooms that still need stock */}
+              {urgent && (
+                <g pointerEvents="none">
+                  <clipPath id={`snow-clip-${shelter.id}`}>
+                    <rect x={room.x + 5} y={room.y + 5} width={room.w - 10} height={room.h - 10} />
+                  </clipPath>
+                  <g clipPath={`url(#snow-clip-${shelter.id})`}>
+                    {roomSnowflakes.map((f) => {
+                      const cx = room.x + 8 + f.xPct * (room.w - 16);
+                      return (
+                        <circle
+                          key={f.id}
+                          cx={cx}
+                          cy={room.y - 6}
+                          r={f.r}
+                          fill="#ffffff"
+                          opacity={0.78}
+                          className="room-snowflake"
+                          style={
+                            {
+                              animationDuration: `${f.dur}s`,
+                              animationDelay: `${f.delay}s`,
+                              '--fall-dist': `${room.h + 24}px`,
+                            } as React.CSSProperties
+                          }
+                        />
+                      );
+                    })}
+                  </g>
+                </g>
+              )}
 
               {/* Architectural outer wall with doorway on left facing corridor */}
               <path
@@ -1047,8 +1210,9 @@ export function ShelterFloorPlan({
           if (!item) return null;
           const { claim, expiring, slot, tagX, tagY } = item;
           const volName = volMap.get(claim.volunteer_id)?.name || 'Volunteer';
+          const isPending = claim.status === 'pending' || claim.status === 'reserved';
           const secsLeft = Math.max(0, Math.ceil((claim.expires_at_ms - nowMs) / 1000));
-          const isUrgentTimer = !expiring && claim.status === 'reserved' && secsLeft <= 5;
+          const isUrgentTimer = !expiring && isPending && secsLeft <= 5;
           const targetShelter = shelterRoomMap.get(claim.shelter_id);
 
           const eyeletX = tagX + 10;
@@ -1131,15 +1295,15 @@ export function ShelterFloorPlan({
                 x={tagX + 20}
                 y={tagY + 27}
                 className="tabular"
-                fontSize="10.5"
+                fontSize="10.2"
                 fontWeight="500"
                 fill={expiring ? '#57524a' : isUrgentTimer ? '#9e5908' : '#2a5c43'}
               >
                 {expiring
                   ? 'Expired'
-                  : claim.status === 'in_transit'
-                    ? 'Confirmed · en route'
-                    : `Held · ${secsLeft}s`}
+                  : isPending
+                    ? `Pending · ${secsLeft}s`
+                    : formatStageLabel(claim.status)}
               </text>
             </g>
           );
@@ -1205,11 +1369,11 @@ export function ShelterFloorPlan({
                       x={baseTagX + 20}
                       y={ty + 28.5}
                       className="sans"
-                      fontSize="11"
+                      fontSize="10.5"
                       fontWeight="600"
                       fill={tag.won ? '#2a5c43' : '#9e5908'}
                     >
-                      {tag.won ? 'Held · stuck to slot' : 'Already held.'}
+                      {tag.won ? 'Held · stuck to crate' : tag.note}
                     </text>
                   </g>
                 );
@@ -1229,47 +1393,44 @@ export function ShelterFloorPlan({
           {popover.kind === 'claim' ? (
             <>
               <div className="serif" style={{ fontSize: '1.08rem', fontWeight: 600 }}>
-                {batchMap.get(popover.claim.batch_id)?.boat_name || 'Slot'} · {popover.claim.quantity}
+                {batchMap.get(popover.claim.batch_id)?.boat_name || 'Crate'} · {popover.claim.quantity}
               </div>
               <div className="sans" style={{ fontSize: '0.82rem', color: 'var(--ink-mid)' }}>
                 {volMap.get(popover.claim.volunteer_id)?.name || 'Volunteer'} →{' '}
                 {shelters.find((s) => s.id === popover.claim.shelter_id)?.name || 'Shelter'}
               </div>
+              <div className="sans" style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--pine)' }}>
+                Stage: {formatStageLabel(popover.claim.status, popover.claim.is_expired)}
+              </div>
               <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                {popover.claim.status === 'reserved' && (
+                {(() => {
+                  const next = getNextStageAction(popover.claim.status);
+                  if (!next) return null;
+                  return (
+                    <button
+                      type="button"
+                      className="ink-btn ink-btn-pine"
+                      onClick={async () => {
+                        await onTransitionClaim(popover.claim.id, next.action);
+                        setPopover(null);
+                      }}
+                    >
+                      {next.label}
+                    </button>
+                  );
+                })()}
+                {ACTIVE_CLAIM_STATUSES.has(popover.claim.status) && (
                   <button
                     type="button"
-                    className="ink-btn ink-btn-pine"
+                    className="ink-btn"
                     onClick={async () => {
-                      await onTransitionClaim(popover.claim.id, 'depart');
+                      await onTransitionClaim(popover.claim.id, 'cancel');
                       setPopover(null);
                     }}
                   >
-                    Confirm &amp; dispatch
+                    Cancel claim
                   </button>
                 )}
-                {popover.claim.status === 'in_transit' && (
-                  <button
-                    type="button"
-                    className="ink-btn ink-btn-pine"
-                    onClick={async () => {
-                      await onTransitionClaim(popover.claim.id, 'deliver');
-                      setPopover(null);
-                    }}
-                  >
-                    Mark delivered
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="ink-btn"
-                  onClick={async () => {
-                    await onTransitionClaim(popover.claim.id, 'cancel');
-                    setPopover(null);
-                  }}
-                >
-                  Release tag
-                </button>
               </div>
             </>
           ) : (
@@ -1324,6 +1485,45 @@ export function ShelterFloorPlan({
           )}
         </div>
       )}
+
+      {/* Visible claim log with timestamps + totals bar */}
+      <div className="plan-log-strip" onClick={(e) => e.stopPropagation()}>
+        <div className="plan-log-header">
+          <span className="plan-log-title">CLAIM LOG</span>
+          {snapshot.report && (
+            <span className="plan-totals tabular">
+              Donated <strong>{snapshot.report.totals.donated}</strong> · Remaining{' '}
+              <strong>{snapshot.report.totals.remaining}</strong> · Reserved{' '}
+              <strong>{snapshot.report.totals.reserved}</strong> · Distributed{' '}
+              <strong>{snapshot.report.totals.distributed}</strong>
+            </span>
+          )}
+          <button type="button" className="ink-btn ink-btn-quiet" onClick={() => onOpenLogbook('claims')}>
+            All ({snapshot.claims.length})
+          </button>
+        </div>
+        <div className="plan-log-items">
+          {recentClaims.length === 0 ? (
+            <span className="plan-log-empty">No claims recorded yet</span>
+          ) : (
+            recentClaims.map((c) => {
+              const label = formatStageLabel(c.status, c.is_expired);
+              const ts = c.updated_at_ms || c.created_at_ms;
+              const crateName = batchMap.get(c.batch_id)?.boat_name || 'Crate';
+              const volName = volMap.get(c.volunteer_id)?.name || 'Volunteer';
+              return (
+                <span
+                  key={c.id}
+                  className={`plan-log-chip ${c.is_expired || c.status === 'cancelled' ? 'chip-faded' : ACTIVE_CLAIM_STATUSES.has(c.status) ? 'chip-green' : 'chip-done'}`}
+                >
+                  {truncateText(volName, 12)} · {c.quantity} ({truncateText(crateName, 10)}) · {label}{' '}
+                  <em>{formatTimeShort(ts)}</em>
+                </span>
+              );
+            })
+          )}
+        </div>
+      </div>
 
       {/* Slim architectural title-block strip at bottom */}
       <div className="plan-action-strip" onClick={(e) => e.stopPropagation()}>
@@ -1394,23 +1594,43 @@ export function ShelterFloorPlan({
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            className="ink-btn ink-btn-pine"
-            disabled={!canAct || !volB || busy}
-            onClick={handleRace}
-          >
-            Race two tags
-          </button>
-          <button
-            type="button"
-            className="ink-btn"
-            disabled={!canAct || busy}
-            onClick={handleSingleClaim}
-          >
-            Attach tag
-          </button>
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <button
+              type="button"
+              className="ink-btn ink-btn-pine"
+              disabled={!canAct || !volB || busy}
+              onClick={handleRace}
+            >
+              Race two tags
+            </button>
+            {(!canAct || !volB) && !busy && (
+              <span style={{ fontSize: '0.72rem', color: 'var(--amber-deep)' }} role="note">
+                {!snapshot.settings.reservation_expiry_seconds
+                  ? 'Save a hold window in Settings first.'
+                  : !volB
+                  ? 'Select Volunteer 2 to race two tags.'
+                  : 'Select a crate, shelter, volunteer, and quantity.'}
+              </span>
+            )}
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <button
+              type="button"
+              className="ink-btn"
+              disabled={!canAct || busy}
+              onClick={handleSingleClaim}
+            >
+              Attach tag
+            </button>
+            {!canAct && !busy && (
+              <span style={{ fontSize: '0.72rem', color: 'var(--amber-deep)' }} role="note">
+                {!snapshot.settings.reservation_expiry_seconds
+                  ? 'Save a hold window in Settings first.'
+                  : 'Select a crate, shelter, volunteer, and quantity.'}
+              </span>
+            )}
+          </div>
           {lastClaimPayload && (
             <button type="button" className="ink-btn ink-btn-quiet" disabled={busy} onClick={handleRetryIdempotent}>
               Retry key

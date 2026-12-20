@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import json
+import os
+import threading
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Optional
 
 from boto3.dynamodb.conditions import Key
@@ -8,6 +12,65 @@ from botocore.exceptions import ClientError
 
 from app.aws_clients import get_dynamodb_client, get_dynamodb_resource
 from app.config import get_settings
+
+_LOCAL_MOCK_DATA_FILE = Path(__file__).resolve().parents[1] / "data" / "local_mock_db.json"
+_SNAPSHOT_LOCK = threading.Lock()
+
+
+def _local_mock_persistence_enabled() -> bool:
+    settings = get_settings()
+    return bool(settings.use_local_aws_mock and not settings.dynamodb_endpoint_url)
+
+
+def save_local_mock_snapshot() -> None:
+    """Persist the in-memory mock DynamoDB table to backend/data/local_mock_db.json."""
+    if not _local_mock_persistence_enabled():
+        return
+    with _SNAPSHOT_LOCK:
+        table = get_table()
+        items: list[dict[str, Any]] = []
+        kwargs: dict[str, Any] = {}
+        while True:
+            resp = table.scan(**kwargs)
+            items.extend(resp.get("Items", []))
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            kwargs["ExclusiveStartKey"] = last_key
+
+        payload = {
+            "table_name": get_settings().dynamodb_table_name,
+            "items": [to_python(item) for item in items],
+        }
+        _LOCAL_MOCK_DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = _LOCAL_MOCK_DATA_FILE.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp_path, _LOCAL_MOCK_DATA_FILE)
+
+
+def load_local_mock_snapshot() -> int:
+    """Restore mock DynamoDB items from backend/data/local_mock_db.json if present."""
+    if not _local_mock_persistence_enabled():
+        return 0
+    if not _LOCAL_MOCK_DATA_FILE.exists():
+        return 0
+    try:
+        raw = json.loads(_LOCAL_MOCK_DATA_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0
+    items = raw.get("items") if isinstance(raw, dict) else None
+    if not isinstance(items, list):
+        return 0
+
+    table = get_table()
+    loaded = 0
+    with _SNAPSHOT_LOCK:
+        with table.batch_writer() as batch:
+            for item in items:
+                if isinstance(item, dict) and "PK" in item and "SK" in item:
+                    batch.put_item(Item=to_dynamodb(item))
+                    loaded += 1
+    return loaded
 
 
 def to_python(obj: Any) -> Any:
@@ -126,6 +189,7 @@ def put_entity(item: dict[str, Any]) -> dict[str, Any]:
     table = get_table()
     clean = to_dynamodb(item)
     table.put_item(Item=clean)
+    save_local_mock_snapshot()
     return to_python(clean)
 
 
@@ -136,6 +200,7 @@ def delete_entity(pk: str, sk: str) -> bool:
             Key={"PK": pk, "SK": sk},
             ConditionExpression="attribute_exists(PK)",
         )
+        save_local_mock_snapshot()
         return True
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":

@@ -140,5 +140,10 @@ class ClaimCreate(BaseModel):
     expiry_seconds: Optional[int] = Field(default=None, gt=0)
 
 
+ClaimStage = Literal["pending", "assigned", "picked_up", "in_transit", "delivered", "cancelled"]
+ClaimAction = Literal["assign", "pick_up", "depart", "in_transit", "deliver", "cancel"]
+
+
 class ClaimTransitionRequest(BaseModel):
-    action: Literal["depart", "deliver", "cancel"]
+    action: Optional[ClaimAction] = None
+    status: Optional[ClaimStage] = None

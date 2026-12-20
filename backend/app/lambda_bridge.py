@@ -8,6 +8,7 @@ from fastapi import HTTPException
 
 from app.aws_clients import get_lambda_client
 from app.config import get_settings
+from app.db import save_local_mock_snapshot
 
 
 def _sync_lambda_env() -> None:
@@ -29,7 +30,11 @@ def _sync_lambda_env() -> None:
         os.environ["AWS_SECRET_ACCESS_KEY"] = settings.aws_secret_access_key
 
 
-def invoke_inventory_lambda(operation: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+def invoke_inventory_lambda(
+    operation: str,
+    payload: dict[str, Any],
+    raise_on_error: bool = True,
+) -> tuple[int, dict[str, Any]]:
     """Invoke the Moor inventory AWS Lambda (via boto3 Lambda or in-process handler)."""
     settings = get_settings()
     event = {"operation": operation, "payload": payload}
@@ -59,8 +64,13 @@ def invoke_inventory_lambda(operation: str, payload: dict[str, Any]) -> tuple[in
     if isinstance(body, str):
         body = json.loads(body)
 
-    if status_code >= 400:
+    if status_code >= 400 and raise_on_error:
         detail = body.get("detail") or body.get("error") or "Inventory Lambda error"
         raise HTTPException(status_code=status_code, detail=detail)
+
+    if status_code < 400 and (
+        operation != "sweep_expired_claims" or int(body.get("expired_count", 0)) > 0
+    ):
+        save_local_mock_snapshot()
 
     return status_code, body

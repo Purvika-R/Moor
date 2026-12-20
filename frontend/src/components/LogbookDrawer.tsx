@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ApiError, api } from '../api';
 import type { HarbourSnapshot, Shelter } from '../types';
 
@@ -9,7 +9,10 @@ interface LogbookDrawerProps {
   nowMs: number;
   onClose: () => void;
   onChanged: () => Promise<void>;
-  onTransitionClaim: (claimId: string, action: 'depart' | 'deliver' | 'cancel') => Promise<void>;
+  onTransitionClaim: (
+    claimId: string,
+    action: 'assign' | 'pick_up' | 'in_transit' | 'depart' | 'deliver' | 'cancel'
+  ) => Promise<void>;
 }
 
 export function LogbookDrawer({
@@ -29,14 +32,19 @@ export function LogbookDrawer({
     snapshot.settings.reservation_expiry_seconds ? String(snapshot.settings.reservation_expiry_seconds) : ''
   );
   const [snsArn, setSnsArn] = useState(snapshot.settings.sns_topic_arn || '');
+  const wasOpenRef = useRef(false);
 
+  // Load server values only when opening; keep local drafts untouched during background polls
   useEffect(() => {
-    setPlanName(snapshot.settings.harbour_name || '');
-    setExpirySecs(
-      snapshot.settings.reservation_expiry_seconds ? String(snapshot.settings.reservation_expiry_seconds) : ''
-    );
-    setSnsArn(snapshot.settings.sns_topic_arn || '');
-  }, [snapshot.settings]);
+    if (open && !wasOpenRef.current) {
+      setPlanName(snapshot.settings.harbour_name || '');
+      setExpirySecs(
+        snapshot.settings.reservation_expiry_seconds ? String(snapshot.settings.reservation_expiry_seconds) : ''
+      );
+      setSnsArn(snapshot.settings.sns_topic_arn || '');
+    }
+    wasOpenRef.current = open;
+  }, [open, snapshot.settings]);
 
   // Categories & Sizes
   const [catName, setCatName] = useState('');
@@ -174,7 +182,13 @@ export function LogbookDrawer({
                           reservation_expiry_seconds: expirySecs ? Number(expirySecs) : undefined,
                           sns_topic_arn: snsArn || undefined,
                         })
-                        .then(() => {}),
+                        .then((saved) => {
+                          setPlanName(saved.harbour_name || '');
+                          setExpirySecs(
+                            saved.reservation_expiry_seconds ? String(saved.reservation_expiry_seconds) : ''
+                          );
+                          setSnsArn(saved.sns_topic_arn || '');
+                        }),
                     'Settings saved'
                   )
                 }
@@ -184,7 +198,17 @@ export function LogbookDrawer({
               <button
                 type="button"
                 className="ink-btn ink-btn-quiet"
-                onClick={() => run(() => api.deleteSettings().then(() => {}), 'Settings cleared')}
+                onClick={() =>
+                  run(
+                    () =>
+                      api.deleteSettings().then(() => {
+                        setPlanName('');
+                        setExpirySecs('');
+                        setSnsArn('');
+                      }),
+                    'Settings cleared'
+                  )
+                }
               >
                 Clear
               </button>
@@ -718,7 +742,77 @@ export function LogbookDrawer({
             </div>
           </details>
 
-          {/* 7. Claims & Lantern Signals */}
+          {/* 7. Reports: Conservation of Totals */}
+          <details className="logbook-section" open={initialSection === 'reports'}>
+            <summary>
+              <span>Inventory Reports</span>
+              <span className="logbook-summary-meta">
+                {snapshot.report?.totals.conserved !== false ? 'Balanced' : 'Check totals'}
+              </span>
+            </summary>
+
+            {snapshot.report ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div
+                  className="tabular"
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+                    gap: 8,
+                    padding: '8px 10px',
+                    background: snapshot.report.totals.conserved ? 'var(--pine-tint)' : 'var(--amber-soft)',
+                    border: `1px solid ${snapshot.report.totals.conserved ? 'var(--pine)' : 'var(--amber)'}`,
+                    fontSize: '0.82rem',
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: '0.68rem', color: 'var(--ink-mid)', textTransform: 'uppercase' }}>Donated</div>
+                    <strong>{snapshot.report.totals.donated}</strong>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: '0.68rem', color: 'var(--ink-mid)', textTransform: 'uppercase' }}>Remaining</div>
+                    <strong>{snapshot.report.totals.remaining}</strong>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: '0.68rem', color: 'var(--ink-mid)', textTransform: 'uppercase' }}>Reserved</div>
+                    <strong>{snapshot.report.totals.reserved}</strong>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: '0.68rem', color: 'var(--ink-mid)', textTransform: 'uppercase' }}>Distributed</div>
+                    <strong>{snapshot.report.totals.distributed}</strong>
+                  </div>
+                </div>
+                <div className="sans" style={{ fontSize: '0.76rem', color: 'var(--ink-mid)' }}>
+                  Reserved includes Pending, Assigned, Picked Up, and In Transit claims. Donated = Remaining + Reserved + Distributed.
+                </div>
+                <div className="logbook-list">
+                  {snapshot.report.by_crate.length === 0 ? (
+                    <div className="sans" style={{ fontSize: '0.84rem', color: 'var(--ink-mid)' }}>
+                      No crates yet
+                    </div>
+                  ) : (
+                    snapshot.report.by_crate.map((row) => (
+                      <div key={row.batch_id} className="logbook-row tabular" style={{ flexWrap: 'wrap' }}>
+                        <span>
+                          <strong>{row.crate_name}</strong> ({catNameById(row.category_id)} · {sizeNameById(row.size_id)})
+                        </span>
+                        <span style={{ fontSize: '0.8rem', color: row.conserved ? 'var(--pine)' : 'var(--amber-deep)' }}>
+                          D:{row.donated} · Rem:{row.remaining} · Res:{row.reserved} · Dist:{row.distributed}{' '}
+                          {row.conserved ? '✓' : '⚠'}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="sans" style={{ fontSize: '0.84rem', color: 'var(--ink-mid)' }}>
+                Report data unavailable
+              </div>
+            )}
+          </details>
+
+          {/* 8. Claims & Lantern Signals */}
           <details className="logbook-section" open={initialSection === 'claims'}>
             <summary>
               <span>Claim Tags &amp; Lantern Signals</span>
@@ -734,50 +828,93 @@ export function LogbookDrawer({
                 </div>
               ) : (
                 snapshot.claims.map((c) => {
+                  const isPending = c.status === 'pending' || c.status === 'reserved';
+                  const isActive =
+                    isPending || c.status === 'assigned' || c.status === 'picked_up' || c.status === 'in_transit';
                   const secsLeft = Math.max(0, Math.ceil((c.expires_at_ms - nowMs) / 1000));
                   const statusLabel = c.is_expired
-                    ? 'expired'
-                    : c.status === 'reserved'
-                      ? 'held'
-                      : c.status === 'in_transit'
-                        ? 'confirmed'
-                        : c.status;
+                    ? 'Expired'
+                    : isPending
+                      ? 'Pending'
+                      : c.status === 'assigned'
+                        ? 'Assigned'
+                        : c.status === 'picked_up'
+                          ? 'Picked Up'
+                          : c.status === 'in_transit'
+                            ? 'In Transit'
+                            : c.status === 'delivered'
+                              ? 'Delivered'
+                              : 'Cancelled';
+                  const fmtTs = (ms?: number) =>
+                    ms ? new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+                  const historyText =
+                    c.stage_history && c.stage_history.length > 0
+                      ? c.stage_history
+                          .map((h) => `${h.stage} @ ${fmtTs(h.timestamp_ms)}`)
+                          .join(' → ')
+                      : `created @ ${fmtTs(c.created_at_ms)}`;
+
                   return (
-                    <div key={c.id} className="logbook-row tabular">
-                      <span>
-                        {slotNameById(c.batch_id)} → {shelterNameById(c.shelter_id)} ({volNameById(c.volunteer_id)},{' '}
-                        {c.quantity}) · <em>{statusLabel}</em>
-                        {c.status === 'reserved' ? ` (${secsLeft}s)` : ''}
-                      </span>
-                      <div style={{ display: 'flex', gap: 4 }}>
-                        {c.status === 'reserved' && (
-                          <button
-                            type="button"
-                            className="ink-btn ink-btn-quiet"
-                            onClick={() => onTransitionClaim(c.id, 'depart')}
-                          >
-                            Confirm
-                          </button>
-                        )}
-                        {c.status === 'in_transit' && (
-                          <button
-                            type="button"
-                            className="ink-btn ink-btn-quiet"
-                            onClick={() => onTransitionClaim(c.id, 'deliver')}
-                          >
-                            Deliver
-                          </button>
-                        )}
-                        {(c.status === 'reserved' || c.status === 'in_transit') && (
-                          <button
-                            type="button"
-                            className="ink-btn ink-btn-quiet"
-                            onClick={() => onTransitionClaim(c.id, 'cancel')}
-                          >
-                            Release
-                          </button>
-                        )}
+                    <div
+                      key={c.id}
+                      className="logbook-row tabular"
+                      style={{ flexDirection: 'column', alignItems: 'stretch', gap: 4 }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <span>
+                          {slotNameById(c.batch_id)} → {shelterNameById(c.shelter_id)} ({volNameById(c.volunteer_id)},{' '}
+                          {c.quantity}) · <em>{statusLabel}</em>
+                          {isPending ? ` (${secsLeft}s)` : ''}
+                        </span>
+                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                          {isPending && (
+                            <button
+                              type="button"
+                              className="ink-btn ink-btn-quiet"
+                              onClick={() => onTransitionClaim(c.id, 'assign')}
+                            >
+                              Assign
+                            </button>
+                          )}
+                          {c.status === 'assigned' && (
+                            <button
+                              type="button"
+                              className="ink-btn ink-btn-quiet"
+                              onClick={() => onTransitionClaim(c.id, 'pick_up')}
+                            >
+                              Pick Up
+                            </button>
+                          )}
+                          {c.status === 'picked_up' && (
+                            <button
+                              type="button"
+                              className="ink-btn ink-btn-quiet"
+                              onClick={() => onTransitionClaim(c.id, 'in_transit')}
+                            >
+                              In Transit
+                            </button>
+                          )}
+                          {c.status === 'in_transit' && (
+                            <button
+                              type="button"
+                              className="ink-btn ink-btn-quiet"
+                              onClick={() => onTransitionClaim(c.id, 'deliver')}
+                            >
+                              Deliver
+                            </button>
+                          )}
+                          {isActive && (
+                            <button
+                              type="button"
+                              className="ink-btn ink-btn-quiet"
+                              onClick={() => onTransitionClaim(c.id, 'cancel')}
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </div>
                       </div>
+                      <div style={{ fontSize: '0.73rem', color: 'var(--ink-mid)' }}>{historyText}</div>
                     </div>
                   );
                 })

@@ -34,22 +34,22 @@ def seed(api_url: str) -> None:
             },
         ).raise_for_status()
 
-        # 2. Categories
+        # 2. Supply Types
         blankets = client.post(
             "/api/categories",
             json={
-                "name": "Wool Blankets",
-                "unit": "bales",
-                "description": "Heavy thermal wool & fleece winter blankets",
+                "name": "Blanket",
+                "unit": "blankets",
+                "description": "Warm winter blankets for shelter rooms",
             },
         ).raise_for_status().json()
 
         jackets = client.post(
             "/api/categories",
             json={
-                "name": "Winter Jackets",
-                "unit": "coats",
-                "description": "Insulated waterproof parkas and winter coats",
+                "name": "Jacket",
+                "unit": "jackets",
+                "description": "Insulated winter jackets",
             },
         ).raise_for_status().json()
 
@@ -57,11 +57,8 @@ def seed(api_url: str) -> None:
         sizes: dict[str, dict] = {}
         for idx, (name, label) in enumerate(
             [
-                ("S", "Small"),
-                ("M", "Medium"),
-                ("L", "Large"),
-                ("XL", "Extra Large"),
-                ("Twin", "Twin / Single Bed"),
+                ("Adult", "Adult"),
+                ("Child", "Child"),
             ],
             start=1,
         ):
@@ -74,14 +71,14 @@ def seed(api_url: str) -> None:
                 .json()
             )
 
-        # 4. Donation Centres (Docks)
+        # 4. Donation Centres (Storerooms)
         north_pier = client.post(
             "/api/centres",
             json={
                 "name": "North Pier Depot",
-                "location": "Harbourfront Warehouse 4",
-                "pier_code": "PIER-N1",
-                "notes": "Primary sorting dock for outerwear",
+                "location": "Warehouse 4",
+                "pier_code": "ROOM-N1",
+                "notes": "Primary sorting storeroom for jackets",
             },
         ).raise_for_status().json()
 
@@ -90,26 +87,28 @@ def seed(api_url: str) -> None:
             json={
                 "name": "East Wharf Annex",
                 "location": "Old Slipway Road",
-                "pier_code": "PIER-E2",
-                "notes": "Bedding and thermal wool intake",
+                "pier_code": "ROOM-E2",
+                "notes": "Blanket intake storeroom",
             },
         ).raise_for_status().json()
 
-        # 5. Shelters (Berths) with configurable need thresholds & current stock
+        # 5. Shelters with requested quantities by supply type and size
         st_nicholas = client.post(
             "/api/shelters",
             json={
                 "name": "St. Nicholas Haven",
-                "location": "South Quay Berth 1",
-                "berth_code": "BERTH-01",
+                "location": "South Wing Room 1",
+                "berth_code": "ROOM-01",
                 "capacity": 85,
                 "thresholds": {
-                    f"{jackets['id']}::{sizes['L']['id']}": 16,
-                    f"{blankets['id']}::{sizes['Twin']['id']}": 24,
+                    f"{jackets['id']}::{sizes['Adult']['id']}": 16,
+                    f"{blankets['id']}::{sizes['Adult']['id']}": 24,
+                    f"{blankets['id']}::{sizes['Child']['id']}": 10,
                 },
                 "stock": {
-                    f"{jackets['id']}::{sizes['L']['id']}": 4,
-                    f"{blankets['id']}::{sizes['Twin']['id']}": 14,
+                    f"{jackets['id']}::{sizes['Adult']['id']}": 4,
+                    f"{blankets['id']}::{sizes['Adult']['id']}": 14,
+                    f"{blankets['id']}::{sizes['Child']['id']}": 4,
                 },
             },
         ).raise_for_status().json()
@@ -117,17 +116,17 @@ def seed(api_url: str) -> None:
         lantern_house = client.post(
             "/api/shelters",
             json={
-                "name": "Lantern House Quay",
-                "location": "South Quay Berth 2",
-                "berth_code": "BERTH-02",
+                "name": "Lantern House",
+                "location": "South Wing Room 2",
+                "berth_code": "ROOM-02",
                 "capacity": 60,
                 "thresholds": {
-                    f"{jackets['id']}::{sizes['M']['id']}": 12,
-                    f"{blankets['id']}::{sizes['Twin']['id']}": 15,
+                    f"{jackets['id']}::{sizes['Child']['id']}": 12,
+                    f"{blankets['id']}::{sizes['Adult']['id']}": 15,
                 },
                 "stock": {
-                    f"{jackets['id']}::{sizes['M']['id']}": 10,
-                    f"{blankets['id']}::{sizes['Twin']['id']}": 16,
+                    f"{jackets['id']}::{sizes['Child']['id']}": 12,
+                    f"{blankets['id']}::{sizes['Adult']['id']}": 15,
                 },
             },
         ).raise_for_status().json()
@@ -137,7 +136,7 @@ def seed(api_url: str) -> None:
             "/api/volunteers",
             json={
                 "name": "Maren Solberg",
-                "call_sign": "SKIFF-04",
+                "call_sign": "VOL-01",
                 "contact": "maren.solberg@example.org",
                 "sns_protocol": "email",
                 "subscribe_sns": True,
@@ -149,7 +148,7 @@ def seed(api_url: str) -> None:
             "/api/volunteers",
             json={
                 "name": "Tomas Lindqvist",
-                "call_sign": "BARGE-09",
+                "call_sign": "VOL-02",
                 "contact": "tomas.lindqvist@example.org",
                 "sns_protocol": "email",
                 "subscribe_sns": True,
@@ -157,15 +156,15 @@ def seed(api_url: str) -> None:
             },
         ).raise_for_status().json()
 
-        # 7. Stock Batches (Boats docked at collection centres)
+        # 7. Stock Crates in storerooms
         b1 = client.post(
             "/api/batches",
             json={
                 "centre_id": north_pier["id"],
                 "category_id": jackets["id"],
-                "size_id": sizes["L"]["id"],
-                "boat_name": "MV Frostbite",
-                "item_label": "Waterproof Alpine Parkas",
+                "size_id": sizes["Adult"]["id"],
+                "boat_name": "Crate A1",
+                "item_label": "Adult winter jackets",
                 "quantity": 12,
             },
         ).raise_for_status().json()
@@ -175,9 +174,9 @@ def seed(api_url: str) -> None:
             json={
                 "centre_id": north_pier["id"],
                 "category_id": jackets["id"],
-                "size_id": sizes["M"]["id"],
-                "boat_name": "SS Northwind",
-                "item_label": "Fleece-Lined Shells",
+                "size_id": sizes["Child"]["id"],
+                "boat_name": "Crate A2",
+                "item_label": "Child winter jackets",
                 "quantity": 8,
             },
         ).raise_for_status().json()
@@ -187,14 +186,14 @@ def seed(api_url: str) -> None:
             json={
                 "centre_id": east_wharf["id"],
                 "category_id": blankets["id"],
-                "size_id": sizes["Twin"]["id"],
-                "boat_name": "Kestrel Barge",
-                "item_label": "Heavy Merino Blankets",
+                "size_id": sizes["Adult"]["id"],
+                "boat_name": "Crate B1",
+                "item_label": "Adult blankets",
                 "quantity": 20,
             },
         ).raise_for_status().json()
 
-        # 8. One active moored claim (with idempotency key)
+        # 8. One active pending claim (with idempotency key)
         client.post(
             "/api/claims",
             json={
@@ -207,11 +206,11 @@ def seed(api_url: str) -> None:
         ).raise_for_status()
 
         print(
-            f"Seeded Moor harbour at {base}: "
-            f"2 categories, {len(sizes)} sizes, 2 centres, 2 shelters, "
+            f"Seeded Moor at {base}: "
+            f"2 supply types (Blanket, Jacket), {len(sizes)} sizes (Adult, Child), 2 storerooms, 2 shelters, "
             f"2 volunteers ({maren['name']}, {tomas['name']}), "
-            f"3 boats ({b1['boat_name']}, {b2['boat_name']}, {b3['boat_name']}), "
-            f"and 1 initial mooring claim (to {lantern_house['name']} & {st_nicholas['name']})."
+            f"3 crates ({b1['boat_name']}, {b2['boat_name']}, {b3['boat_name']}), "
+            f"and 1 initial claim (to {st_nicholas['name']}; {lantern_house['name']} is fully stocked)."
         )
 
 

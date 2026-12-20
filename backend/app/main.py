@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.aws_clients import start_local_mock_if_enabled, stop_local_mock_if_running
 from app.config import get_settings
-from app.db import ensure_table_exists
+from app.db import ensure_table_exists, load_local_mock_snapshot, save_local_mock_snapshot
 from app.expiry_worker import expiry_sweep_loop
 from app.lambda_bridge import _sync_lambda_env
 from app.routers.config_router import router as config_router
@@ -21,6 +21,7 @@ async def lifespan(_app: FastAPI):
     start_local_mock_if_enabled()
     _sync_lambda_env()
     ensure_table_exists()
+    load_local_mock_snapshot()
 
     stop_event = asyncio.Event()
     worker_task = asyncio.create_task(expiry_sweep_loop(stop_event))
@@ -29,6 +30,7 @@ async def lifespan(_app: FastAPI):
     finally:
         stop_event.set()
         await worker_task
+        save_local_mock_snapshot()
         stop_local_mock_if_running()
 
 

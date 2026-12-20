@@ -15,11 +15,13 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
 export class ApiError extends Error {
   status: number;
   detail: string;
+  remaining_qty?: number;
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, remaining_qty?: number) {
     super(detail);
     this.status = status;
     this.detail = detail;
+    this.remaining_qty = remaining_qty;
   }
 }
 
@@ -36,7 +38,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const data = text ? JSON.parse(text) : {};
   if (!res.ok) {
     const detail = data?.detail || data?.error || `HTTP ${res.status}`;
-    throw new ApiError(res.status, detail);
+    const remaining_qty = typeof data?.remaining_qty === 'number' ? data.remaining_qty : undefined;
+    throw new ApiError(res.status, detail, remaining_qty);
   }
   return data as T;
 }
@@ -171,7 +174,10 @@ export const api = {
     idempotency_key: string;
     expiry_seconds?: number;
   }) => request<ClaimResponse>('/api/claims', { method: 'POST', body: JSON.stringify(payload) }),
-  transitionClaim: (claimId: string, action: 'depart' | 'deliver' | 'cancel') =>
+  transitionClaim: (
+    claimId: string,
+    action: 'assign' | 'pick_up' | 'in_transit' | 'depart' | 'deliver' | 'cancel'
+  ) =>
     request<{ claim: ClaimResponse['claim'] }>(`/api/claims/${claimId}/transition`, {
       method: 'POST',
       body: JSON.stringify({ action }),

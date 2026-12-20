@@ -68,7 +68,20 @@ export interface StockBatch {
   created_at_ms?: number;
 }
 
-export type ClaimStatus = 'reserved' | 'in_transit' | 'delivered' | 'cancelled';
+export type ClaimStatus =
+  | 'pending'
+  | 'reserved'
+  | 'assigned'
+  | 'picked_up'
+  | 'in_transit'
+  | 'delivered'
+  | 'cancelled';
+
+export interface ClaimStageEntry {
+  stage: ClaimStatus;
+  timestamp_ms: number;
+  reason?: string;
+}
 
 export interface Claim {
   id: string;
@@ -83,12 +96,44 @@ export interface Claim {
   cancel_reason?: string | null;
   is_expired?: boolean;
   idempotency_key: string;
+  stage_history?: ClaimStageEntry[];
   created_at_ms: number;
   expires_at_ms: number;
+  assigned_at_ms?: number;
+  picked_up_at_ms?: number;
+  in_transit_at_ms?: number;
   departed_at_ms?: number;
   delivered_at_ms?: number;
   cancelled_at_ms?: number;
   updated_at_ms?: number;
+}
+
+export interface InventoryReportTotals {
+  donated: number;
+  remaining: number;
+  reserved: number;
+  in_transit: number;
+  distributed: number;
+  conserved: boolean;
+}
+
+export interface CrateReportRow {
+  batch_id: string;
+  crate_name: string;
+  centre_id: string;
+  category_id: string;
+  size_id: string;
+  donated: number;
+  remaining: number;
+  reserved: number;
+  in_transit: number;
+  distributed: number;
+  conserved: boolean;
+}
+
+export interface InventoryReport {
+  totals: InventoryReportTotals;
+  by_crate: CrateReportRow[];
 }
 
 export interface SnsAlert {
@@ -118,6 +163,7 @@ export interface HarbourSnapshot {
   batches: StockBatch[];
   claims: Claim[];
   alerts: SnsAlert[];
+  report?: InventoryReport;
   expired_swept: number;
   server_time_ms: number;
 }
